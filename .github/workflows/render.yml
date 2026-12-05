@@ -1,0 +1,119 @@
+# Renders the "Mob khó nhốt nhất" Minecraft short (engines/minecraft, composition PenShort) in parallel chunks.
+# Mojang textures and sounds are NOT in the repo: each job downloads the official 1.21.11 client jar (textures); the merge job
+# also downloads the vanilla sound events (asset index) for the sound effects.
+# Output: 1080x1920, 24fps, captions burned in, voice + Minecraft sound effects, <= 30 MB (2-pass bitrate cap, resolution kept).
+name: Render Pen short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (1291 total @24fps; at most 20 jobs run, so values under 65 are raised to 65)", default: "65" }
+env:
+  MC_VERSION: "1.21.11"
+  ENGINE: claude-shorts-skills-main/engines/minecraft
+  COMP: PenShort
+  BASE: mc-preview/pen/short
+  SRC_TOTAL: "1614"   # 30fps frames of the composition (53.8 s)
+  OUT_TOTAL: "1291"   # 24fps output frames
+  AUDIO: projects/pen/voice.mp3
+  CAPS: projects/pen/caps.ass
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          t = int("${{ env.OUT_TOTAL }}")
+          c = max(int("${{ inputs.chunk_frames }}" or 65), math.ceil(t / 20))   # never more than 20 jobs
+          print("matrix=" + json.dumps({"include": [{"idx": i, "start": s, "end": min(s + c, t)} for i, s in enumerate(range(0, t, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q -o project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+      - name: npm ci
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: npm ci || npm install
+      - name: Official Mojang client jar -> textures
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the sets (build_pen.py also copies the skin and writes the plan)
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: python3 scripts/pen/build_pen.py
+      - name: Browser
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 processes)
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          for k in 0 1; do node scripts/ci/render_frames.mjs $k 2 ${{ matrix.start }} ${{ matrix.end }} & done
+          wait
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          ffmpeg -y -v error -framerate 24 -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: "${{ env.ENGINE }}/chunk.mp4", retention-days: 3 }
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q -o project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-numpy
+      - uses: actions/download-artifact@v4
+        with: { path: "${{ env.ENGINE }}/chunks", pattern: "chunk-*" }
+      - name: Sound effects (vanilla Minecraft sounds from Mojang) mixed with the voice
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          mkdir -p out
+          if python3 scripts/pen/fetch_sounds.py "$MC_VERSION" out/sfx_src && python3 scripts/pen/mix_sfx.py out/sfx_src/events.json out/sfx.wav; then
+            ffmpeg -y -v error -i "$AUDIO" -i out/sfx.wav -filter_complex "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[v];[1:a]volume=1.0[s];[v][s]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]" -map "[a]" out/mix.wav
+          else
+            echo "::warning::sound effects failed, voice only"
+            ffmpeg -y -v error -i "$AUDIO" -ar 48000 out/mix.wav
+          fi
+      - name: Concat, captions, audio, size cap
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          A=out/mix.wav; V="subtitles=$CAPS"; DUR=$(python3 -c "print($OUT_TOTAL/24)")
+          ffmpeg -y -v error -i raw.mp4 -i "$A" -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r 24 -c:a aac -b:a 128k -shortest -movflags +faststart pen.mp4
+          if [ $(stat -c%s pen.mp4) -gt 30000000 ]; then
+            BR=$(python3 -c "print(int(28.5e6*8/$DUR/1000-128))")
+            ffmpeg -y -v error -i raw.mp4 -vf "$V" -c:v libx264 -preset slow -b:v ${BR}k -pass 1 -an -pix_fmt yuv420p -r 24 -f null /dev/null
+            ffmpeg -y -v error -i raw.mp4 -i "$A" -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -b:v ${BR}k -pass 2 -pix_fmt yuv420p -r 24 -c:a aac -b:a 128k -shortest -movflags +faststart pen.mp4
+          fi
+          ls -l pen.mp4
+      - name: Check frame count
+        working-directory: ${{ github.workspace }}/${{ env.ENGINE }}
+        run: |
+          python3 - <<PY
+          import subprocess
+          n = int(subprocess.check_output(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", "pen.mp4"]).decode().strip())
+          print("frames", n, "expected", ${{ env.OUT_TOTAL }})
+          assert n == ${{ env.OUT_TOTAL }}, "frame count mismatch"
+          PY
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate,codec_type -of csv pen.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: pen-short, path: "${{ env.ENGINE }}/pen.mp4", if-no-files-found: error }
